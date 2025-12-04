@@ -3,6 +3,7 @@ services:
     image: epam/ai-dial-chat-themes:development
     ports:
       - "3001:8080"
+    platform: linux/amd64
 
   chat:
     ports:
@@ -39,6 +40,7 @@ services:
     ports:
       - "8080:8080"
     image: epam/ai-dial-core:development
+    platform: linux/amd64
     environment:
       'AIDIAL_SETTINGS': '/opt/settings/settings.json'
       'JAVA_OPTS': '-Dgflog.config=/opt/settings/gflog.xml'
@@ -64,3 +66,14 @@ services:
       DIAL_URL: "http://core:8080"
       LOG_LEVEL: "INFO"
 
+  ddg-search:
+    image: khshanovskyi/ddg-mcp-server:latest
+    platform: linux/amd64
+    ports:
+      - "8051:8000"
+    environment:
+      LOG_LEVEL: "INFO"
+      MCP_TRANSPORT: "streamable-http"
+    restart: unless-stopped
+    mem_limit: 512M
+    cpus: 0.5

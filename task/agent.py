@@ -4,7 +4,8 @@ from typing import Any
 
 from aidial_client import AsyncDial
 from aidial_client.types.chat.legacy.chat_completion import CustomContent, ToolCall
-from aidial_sdk.chat_completion import Message, Role, Choice, Request, Response
+from aidial_sdk.chat_completion import Message, Role, Choice, Request, Response, MessageContentTextPart
+from pydantic import StrictStr
 
 from task.tools.base import BaseTool
 from task.tools.models import ToolCallParams
@@ -27,7 +28,11 @@ class GeneralPurposeAgent:
         #    on the tool call step
         # 3. Create dict with `state` name. Inside this dict we need to add `TOOL_CALL_HISTORY_KEY` with empty array.
         #    Here, in state, we will 'hide' tool call history. We need it since we need to preserve full conversation history.
-        raise NotImplementedError()
+        self.endpoint = endpoint
+        self.system_prompt = system_prompt
+        self.tools = tools
+        self.tools_dict: dict[str, BaseTool] = {tool.name: tool for tool in tools}
+        self.state: dict[str, list[dict]] = {TOOL_CALL_HISTORY_KEY: []}
 
     async def handle_request(self, deployment_name: str, choice: Choice, request: Request, response: Response) -> Message:
         #TODO:
@@ -69,8 +74,59 @@ class GeneralPurposeAgent:
         #       - to the `state` to `TOOL_CALL_HISTORY_KEY` append `assistant_message` as dict and exclude none from this dict
         #       - extend the `state` `TOOL_CALL_HISTORY_KEY` with tool_messages that we executed above
         #       - finally make recursive call
-        # 7. We don't have any tool calls and reasy to finish user request. Set choice with `state` and return `assistant_message`
-        raise NotImplementedError()
+        # 7. We don't have any tool calls and ready to finish user request. Set choice with `state` and return `assistant_message`
+        api_key = request.api_key
+        client = AsyncDial(
+            base_url=self.endpoint,
+            api_key=api_key,
+            api_version=request.api_version
+        )
+        chunks = await client.chat.completions.create(
+                messages=self._prepare_messages(request.messages),
+                tools=[tool.schema for tool in self.tools],
+                deployment_name=deployment_name,
+                stream=True
+        )
+        tool_call_index_map: dict[int, ToolCall] = {}
+        content = ''
+        async for chunk in chunks:
+            if chunk.choices and len(chunk.choices) > 0:
+                delta = chunk.choices[0].delta
+                if delta:
+                    if delta.content:
+                        choice.append_content(delta.content)
+                        content += delta.content
+                    if delta.tool_calls:
+                        for tool_call_delta in delta.tool_calls:
+                            # first chunk of tool call
+                            if tool_call_delta.id:
+                                tool_call_index_map[tool_call_delta.index] = tool_call_delta
+                            else:
+                                existing_tool_call_delta = tool_call_index_map.get(tool_call_delta.index, {})
+                                if tool_call_delta.function:
+                                    argument_chunk = tool_call_delta.function.arguments or ''
+                                    existing_tool_call_delta.function.arguments += argument_chunk
+        assistant_message = Message(
+            role=Role.ASSISTANT,
+            content=content,
+            tool_calls=[ToolCall.validate(tool_call) for tool_call in tool_call_index_map.values()]
+        )
+
+        if assistant_message.tool_calls:
+            tasks = [self._process_tool_call(
+                tool_call=tool_call,
+                choice=choice,
+                api_key=request.api_key,
+                conversation_id=request.headers.get('x-conversation-id', '')
+            ) for tool_call in assistant_message.tool_calls]
+            tool_call_results: list[dict[str, Any]] = await asyncio.gather(*tasks)
+            self.state[TOOL_CALL_HISTORY_KEY].append(assistant_message.dict(exclude_none=True))
+            self.state[TOOL_CALL_HISTORY_KEY].extend(tool_call_results)
+            return await self.handle_request(deployment_name=deployment_name, choice=choice, request=request,
+                                             response=response)
+
+        choice.set_state(self.state)
+        return assistant_message
 
     def _prepare_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         #TODO:
@@ -80,7 +136,18 @@ class GeneralPurposeAgent:
         #    easier to manipulate LLM, so, best practices are to hide system prompt)
         # 3. Print history: iterate through unpacked messages and print as json (json.dumps)
         # 4. Return unpacked messages
-        raise NotImplementedError()
+        unpacked_messages = unpack_messages(messages, self.state[TOOL_CALL_HISTORY_KEY])
+        system_message = {
+            "role": Role.SYSTEM.value,
+            "content": self.system_prompt
+        }
+        unpacked_messages.insert(0, system_message)
+        for msg in unpacked_messages:
+            print(f"     {json.dumps(msg)}")
+
+        print(f"{'-' * 100}\n")
+
+        return unpacked_messages
 
     async def _process_tool_call(self, tool_call: ToolCall, choice: Choice, api_key: str, conversation_id: str) -> dict[str, Any]:
         #TODO:
@@ -96,4 +163,22 @@ class GeneralPurposeAgent:
         # 5. Execute tool
         # 6. Close stage with StageProcessor
         # 7. Return tool message as dict and don't forget to exclude none
-        raise NotImplementedError()
+        tool_name = tool_call.function.name
+        stage = StageProcessor.open_stage(choice, tool_name)
+        tool = self.tools_dict.get(tool_name, {})
+        if tool.show_in_stage:
+            stage.append_content("## Request arguments: \n")
+            stage.append_content(
+                f"```json\n\r{json.dumps(json.loads(tool_call.function.arguments), indent=2)}\n\r```\n\r")
+            stage.append_content("## Response: \n")
+
+        tool_message = await tool.execute(ToolCallParams(
+            tool_call=tool_call,
+            stage=stage,
+            choice=choice,
+            api_key=api_key,
+            conversation_id=conversation_id
+        ))
+
+        StageProcessor.close_stage_safely(stage)
+        return tool_message.dict(exclude_none=True)
