@@ -67,8 +67,8 @@ class GeneralPurposeAgentApplication(ChatCompletion):
             )
         ]
 
-        # mcp_client = await MCPClient.create('http://localhost:8050/mcp')
-        # tools.append(PythonCodeInterpreterTool(mcp_client, await mcp_client.get_tools(), 'execute_code', DIAL_ENDPOINT))
+        mcp_client = await MCPClient.create('http://localhost:8050/mcp')
+        tools.append(PythonCodeInterpreterTool(mcp_client, await mcp_client.get_tools(), 'execute_code', DIAL_ENDPOINT))
 
         # tools.extend(await self._get_mcp_tools('http://localhost:8051/mcp'))
         ddg_mcp_url = os.getenv('DDG_MCP_URL', "http://localhost:8051/mcp")
